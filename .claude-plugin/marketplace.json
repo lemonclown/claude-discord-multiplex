@@ -1,0 +1,16 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "discord-multiplex-mp",
+  "description": "Local marketplace hosting the discord-multiplex plugin fork (owner/proxy IPC for one-bot multi-session Discord).",
+  "owner": {
+    "name": "clown"
+  },
+  "plugins": [
+    {
+      "name": "discord-multiplex",
+      "description": "Discord channel plugin with owner/proxy multiplexing: one bot token, N isolated Claude sessions, each scoped to its own access.json.",
+      "category": "messaging",
+      "source": "./plugins/discord-multiplex"
+    }
+  ]
+}

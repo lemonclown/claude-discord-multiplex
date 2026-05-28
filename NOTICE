@@ -1,0 +1,23 @@
+claude-discord-multiplex
+Copyright 2026 wookseon
+
+This product includes software developed by Anthropic (https://anthropic.com/).
+
+It is a derivative work of the `discord/0.0.4` plugin from
+https://github.com/anthropics/claude-plugins-official, used under the Apache
+License, Version 2.0.
+
+Modifications introduced in this fork:
+- Added owner/proxy multiplexing layer (`multiplex.ts`, IPC server/client
+  inside `server.ts`) so one Discord bot token can serve multiple Claude
+  Code sessions on the same host, each scoped to its own `access.json`.
+- Extracted tool execution into a callable `executeToolLocally` so proxy
+  tool calls can be dispatched over IPC to the owner.
+- Added a `gateData()` variant of the gate that operates on serialized
+  message snapshots (proxies don't run a discord.js Client).
+- Plugin manifest renamed from `discord` to `discord-multiplex` to allow
+  side-by-side install with the upstream plugin.
+- Added optional file-logging diagnostic path (`DISCORD_MUX_DEBUG`).
+
+The original `LICENSE` and `ACCESS.md` files from the upstream plugin are
+preserved in `plugins/discord-multiplex/` unchanged.

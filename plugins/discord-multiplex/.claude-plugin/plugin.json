@@ -1,0 +1,12 @@
+{
+  "name": "discord-multiplex",
+  "description": "Forked Discord channel plugin with owner/proxy multiplexing: multiple Claude sessions share one bot token, each scoped to its own access.json via local Unix socket IPC.",
+  "version": "0.0.4-multiplex.1",
+  "keywords": [
+    "discord",
+    "messaging",
+    "channel",
+    "mcp",
+    "multiplex"
+  ]
+}
