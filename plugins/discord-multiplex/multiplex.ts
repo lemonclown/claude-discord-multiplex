@@ -1,30 +1,31 @@
 /**
- * Owner/proxy multiplex for the Discord plugin.
+ * Daemon/proxy IPC primitives for the Discord plugin.
  *
- * One Claude Code process becomes the *owner* — it holds the discord.js
- * gateway connection and exposes a Unix socket. Subsequent Claude sessions
- * launched with the same plugin become *proxies*: no gateway connection,
- * they tunnel inbound messages and outbound tool calls through the owner.
+ * v2 architecture: a long-running `daemon` process owns the discord.js
+ * gateway and listens on a Unix socket. Every Claude Code session running
+ * the plugin connects as a *proxy*: no gateway, no bot token, just IPC.
+ * Inbound messages fan out from the daemon; outbound tool calls + permission
+ * requests tunnel from proxies back through the daemon.
  *
- * Each session (owner included) keeps its own `DISCORD_STATE_DIR` with its
- * own `access.json`, so the access policy stays per-session even though the
- * bot identity is shared.
+ * Each proxy keeps its own `DISCORD_STATE_DIR` with its own `access.json`,
+ * so policy stays per-session even though the bot identity is shared.
  *
- * Strict failure mode: if the owner dies, proxies exit too. No auto-failover
- * in v1 — keeps recovery semantics predictable while the design settles.
+ * Proxy reconnect: on socket disconnect proxies do exponential backoff
+ * (1→2→4→8→…→30s) and resubscribe when the daemon comes back. Permission
+ * requests in flight at disconnect time are not replayed — they're lost
+ * and the calling Claude session will time out.
  */
 
 import net from 'net'
 import { homedir } from 'os'
 import { join } from 'path'
-import { existsSync, unlinkSync, mkdirSync } from 'fs'
+import { mkdirSync } from 'fs'
 
-export const OWNER_SOCK_PATH = join(homedir(), '.claude', 'channels', 'discord', 'owner.sock')
+export const STATE_DIR_GLOBAL = join(homedir(), '.claude', 'channels', 'discord')
+export const OWNER_SOCK_PATH = join(STATE_DIR_GLOBAL, 'owner.sock')
+export const DAEMON_PID_FILE = join(STATE_DIR_GLOBAL, 'daemon.pid')
 
-export type Mode = 'owner' | 'proxy'
-
-// Plain-JSON snapshot of a discord.js Message — enough for the proxy to gate
-// and to surface to its Claude session without needing a Client of its own.
+/** Plain-JSON snapshot of a discord.js Message. Proxies don't have a Client. */
 export type SerializedMessage = {
   chat_id: string
   message_id: string
@@ -36,15 +37,32 @@ export type SerializedMessage = {
   content: string
   attachments: Array<{ name: string; content_type: string | null; size: number }>
   created_at: string
-  /** True if the message mentions the bot or replies to a bot message. Owner-computed. */
+  /** True if the message mentions the bot or replies to a bot message. Daemon-computed. */
   mentioned_bot: boolean
 }
 
+/** Proxy → daemon handshake right after socket connect. */
+export type IPCHello = {
+  type: 'hello'
+  state_dir: string
+  version: string
+}
+
+/** Daemon → proxy handshake ack. Includes bot identity for sanity checks. */
+export type IPCHelloAck = {
+  type: 'hello_ack'
+  daemon_pid: number
+  bot_user_id: string | null
+  bot_username: string | null
+}
+
+/** Daemon → proxy: a Discord message arrived. Proxy decides whether to deliver. */
 export type IPCInbound = {
   type: 'inbound'
   msg: SerializedMessage
 }
 
+/** Proxy → daemon: invoke a Discord tool. Result returned as IPCToolResult. */
 export type IPCToolCall = {
   type: 'tool_call'
   id: string
@@ -52,6 +70,7 @@ export type IPCToolCall = {
   args: Record<string, unknown>
 }
 
+/** Daemon → proxy: result of a previously-issued tool_call. */
 export type IPCToolResult = {
   type: 'tool_result'
   id: string
@@ -61,67 +80,47 @@ export type IPCToolResult = {
   error?: string
 }
 
-export type IPCMessage = IPCInbound | IPCToolCall | IPCToolResult
-
-export type DetectResult =
-  | { mode: 'owner'; server: net.Server }
-  | { mode: 'proxy'; client: net.Socket }
-
 /**
- * Try to claim the owner socket. If bind fails with EADDRINUSE, check whether
- * the existing socket is alive: if yes → proxy; if stale → unlink and retry.
- *
- * Returns the bound server (owner) or connected client socket (proxy).
+ * Proxy → daemon: Claude on this proxy wants user approval. Daemon DMs the
+ * allowFrom users with buttons; whichever path produces a reply (button click
+ * or text "yes XXXXX") is routed back to this same socket via IPCPermissionReply.
  */
-export async function detectMode(): Promise<DetectResult> {
-  // Ensure parent dir exists (the global state dir).
-  mkdirSync(join(homedir(), '.claude', 'channels', 'discord'), { recursive: true, mode: 0o700 })
-
-  return new Promise<DetectResult>((resolve, reject) => {
-    const tryBind = (allowUnlink: boolean): void => {
-      const server = net.createServer()
-      const onError = (err: NodeJS.ErrnoException): void => {
-        if (err.code === 'EADDRINUSE') {
-          // Socket exists. Probe it.
-          const probe = net.createConnection(OWNER_SOCK_PATH)
-          probe.once('connect', () => {
-            resolve({ mode: 'proxy', client: probe })
-          })
-          probe.once('error', () => {
-            // Dead socket. Clean up and retry once.
-            if (!allowUnlink) {
-              reject(new Error(`stale owner socket at ${OWNER_SOCK_PATH} — could not reclaim`))
-              return
-            }
-            try {
-              if (existsSync(OWNER_SOCK_PATH)) unlinkSync(OWNER_SOCK_PATH)
-            } catch (e) {
-              reject(e as Error)
-              return
-            }
-            tryBind(false)
-          })
-        } else {
-          reject(err)
-        }
-      }
-      server.once('error', onError)
-      server.listen(OWNER_SOCK_PATH, () => {
-        server.removeListener('error', onError)
-        resolve({ mode: 'owner', server })
-      })
-    }
-    tryBind(true)
-  })
+export type IPCPermissionRequest = {
+  type: 'permission_request'
+  request_id: string
+  tool_name: string
+  description: string
+  input_preview: string
 }
 
-/** Line-delimited JSON framing. Simple, debuggable. Newlines forbidden inside payloads. */
+/** Daemon → proxy: user answered a permission request. */
+export type IPCPermissionReply = {
+  type: 'permission_reply'
+  request_id: string
+  behavior: 'allow' | 'deny'
+}
+
+export type IPCMessage =
+  | IPCHello
+  | IPCHelloAck
+  | IPCInbound
+  | IPCToolCall
+  | IPCToolResult
+  | IPCPermissionRequest
+  | IPCPermissionReply
+
+/** Ensure the global state dir exists (for the socket file etc). */
+export function ensureGlobalStateDir(): void {
+  mkdirSync(STATE_DIR_GLOBAL, { recursive: true, mode: 0o700 })
+}
+
+/** Line-delimited JSON framing. Newlines forbidden inside payloads. */
 export function sendMsg(sock: net.Socket, msg: IPCMessage): void {
   if (sock.destroyed || !sock.writable) return
   sock.write(JSON.stringify(msg) + '\n')
 }
 
-/** Subscribe `onMsg` to incoming messages on `sock`. Buffers partial lines. */
+/** Subscribe `onMsg` to incoming framed messages on `sock`. Buffers partial lines. */
 export function readMsgs(sock: net.Socket, onMsg: (m: IPCMessage) => void): void {
   let buf = ''
   sock.on('data', chunk => {

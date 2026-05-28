@@ -124,6 +124,13 @@ If neither exists, stop and tell the user to first set up the Discord channel
    confirmation dialog at startup — blocks detached tmux launches like this
    one).
 
+   This launcher creates a *proxy* session (v2 architecture). The daemon
+   that owns the Discord gateway must be running separately — typically a
+   systemd user unit (`systemctl --user status claude-discord-multiplex`).
+   The proxy retries the daemon socket with exponential backoff, so it's
+   fine to start this session before the daemon is up — it'll just sit
+   idle until the daemon comes online.
+
    Overwrite if it already exists — the env var path is derived from the script's
    own location, so a re-run with the same `<target-dir>` produces the same file.
    Uses the multiplex fork plugin: the first session to start becomes the bot

@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Locate the installed discord-multiplex plugin and exec its daemon.ts.
+#
+# Resolves the plugin path independent of the installed version so this
+# launcher survives plugin updates. Use this as the ExecStart of a systemd
+# service, or run directly under tmux/nohup/screen.
+
+set -euo pipefail
+
+PLUGIN_BASE="${CLAUDE_PLUGIN_CACHE:-$HOME/.claude/plugins/cache}/discord-multiplex-mp/discord-multiplex"
+
+if [[ ! -d "$PLUGIN_BASE" ]]; then
+  echo "discord-multiplex daemon launcher: plugin not installed" >&2
+  echo "  expected install path: $PLUGIN_BASE" >&2
+  echo "  install with: claude plugin install discord-multiplex@discord-multiplex-mp" >&2
+  exit 1
+fi
+
+# Pick the highest version-sorted subdirectory.
+LATEST=$(ls -1d "$PLUGIN_BASE"/*/ 2>/dev/null | sort -V | tail -n1 || true)
+if [[ -z "$LATEST" ]]; then
+  echo "discord-multiplex daemon launcher: no plugin versions found under $PLUGIN_BASE" >&2
+  exit 1
+fi
+
+DAEMON="${LATEST%/}/daemon.ts"
+if [[ ! -f "$DAEMON" ]]; then
+  echo "discord-multiplex daemon launcher: daemon.ts missing at $DAEMON" >&2
+  echo "  the plugin may need updating (this version predates the daemon split)" >&2
+  exit 1
+fi
+
+BUN_BIN="${BUN_BIN:-$HOME/.bun/bin/bun}"
+if [[ ! -x "$BUN_BIN" ]]; then
+  # Fall back to PATH lookup.
+  BUN_BIN=$(command -v bun || true)
+fi
+if [[ -z "$BUN_BIN" ]]; then
+  echo "discord-multiplex daemon launcher: bun not found (set BUN_BIN or add bun to PATH)" >&2
+  exit 1
+fi
+
+exec "$BUN_BIN" "$DAEMON" "$@"

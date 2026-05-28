@@ -1,12 +1,13 @@
 {
   "name": "discord-multiplex",
-  "description": "Forked Discord channel plugin with owner/proxy multiplexing: multiple Claude sessions share one bot token, each scoped to its own access.json via local Unix socket IPC.",
-  "version": "0.0.4-multiplex.1",
+  "description": "Forked Discord channel plugin with daemon/proxy architecture: a persistent daemon owns the bot's gateway and dispatches to N Claude Code proxies, each scoped to its own access.json. Proxies auto-reconnect if the daemon restarts.",
+  "version": "0.0.5-multiplex.2",
   "keywords": [
     "discord",
     "messaging",
     "channel",
     "mcp",
-    "multiplex"
+    "multiplex",
+    "daemon"
   ]
 }

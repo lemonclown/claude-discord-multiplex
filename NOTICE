@@ -7,16 +7,24 @@ It is a derivative work of the `discord/0.0.4` plugin from
 https://github.com/anthropics/claude-plugins-official, used under the Apache
 License, Version 2.0.
 
-Modifications introduced in this fork:
-- Added owner/proxy multiplexing layer (`multiplex.ts`, IPC server/client
-  inside `server.ts`) so one Discord bot token can serve multiple Claude
-  Code sessions on the same host, each scoped to its own `access.json`.
-- Extracted tool execution into a callable `executeToolLocally` so proxy
-  tool calls can be dispatched over IPC to the owner.
-- Added a `gateData()` variant of the gate that operates on serialized
-  message snapshots (proxies don't run a discord.js Client).
+Major modifications introduced in this fork:
+
+- v0.0.4-multiplex.1 — Added owner/proxy mode within a single MCP server
+  binary (the first Claude session to start became the owner, holding the
+  discord.js Client and serving subsequent sessions as proxies over a
+  Unix socket).
+
+- v0.0.5-multiplex.2 — Split the owner into a standalone daemon
+  (`daemon.ts`). Every Claude Code session now runs the proxy code path
+  exclusively (`server.ts` was rewritten as proxy-only with
+  exponential-backoff reconnect). The daemon is supervised independently
+  (systemd user unit included). Permission-relay is now routed via a
+  `request_id → proxy_socket` table so multiple proxies can request
+  approvals concurrently.
+
 - Plugin manifest renamed from `discord` to `discord-multiplex` to allow
   side-by-side install with the upstream plugin.
+
 - Added optional file-logging diagnostic path (`DISCORD_MUX_DEBUG`).
 
 The original `LICENSE` and `ACCESS.md` files from the upstream plugin are

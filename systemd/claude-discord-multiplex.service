@@ -1,0 +1,32 @@
+[Unit]
+Description=Discord multiplex daemon for Claude Code
+Documentation=https://github.com/lemonclown/claude-discord-multiplex
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Adjust this path if you put the launcher elsewhere. The launcher
+# auto-resolves the installed plugin version under ~/.claude/plugins/cache/.
+ExecStart=%h/.local/bin/claude-discord-multiplex-daemon
+
+# Restart on any non-zero exit, but back off so a misconfigured token
+# doesn't burn cycles.
+Restart=on-failure
+RestartSec=5
+StartLimitBurst=5
+StartLimitIntervalSec=60
+
+# Optional: enable file-logging to aid debugging.
+# Environment=DISCORD_MUX_DEBUG=1
+# Environment=DISCORD_MUX_DEBUG_FILE=%h/.cache/discord-mux.log
+
+# Use the system's default working dir; the daemon resolves its STATE_DIR
+# from $DISCORD_STATE_DIR (defaults to ~/.claude/channels/discord).
+
+# Log to journald.
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

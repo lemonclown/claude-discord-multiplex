@@ -1,35 +1,37 @@
 # claude-discord-multiplex
 
-Discord channel plugin for [Claude Code](https://claude.com/claude-code) with **owner/proxy multiplexing**: one Discord bot token shared across many Claude sessions, each scoped to its own channel.
+Discord channel plugin for [Claude Code](https://claude.com/claude-code) with a **daemon/proxy architecture**: a long-running daemon holds the Discord bot's gateway, and N Claude sessions attach as lightweight proxies — each scoped to its own `access.json` — without needing additional bot tokens.
 
-A fork of [`anthropics/claude-plugins-official` → `discord/0.0.4`](https://github.com/anthropics/claude-plugins-official) that swaps the single-Client design for a Unix-socket dispatcher. The first Claude session to start becomes the gateway *owner*; subsequent sessions attach as *proxies* — they reuse the owner's gateway connection and only see messages from channels in their own `access.json`.
+A fork of [`anthropics/claude-plugins-official` → `discord/0.0.4`](https://github.com/anthropics/claude-plugins-official) reorganized so the bot gateway lives outside any particular Claude session. Daemon is supervised independently (systemd, etc.); proxies auto-reconnect across daemon restarts.
 
 ## Why
 
-The upstream plugin opens one Discord gateway connection per Claude session. Discord rules out N sessions sharing one bot token: the gateway only honors one active websocket per token, so two sessions racing on the same bot end up kicking each other off. To run isolated Claude sessions per channel today you need a separate bot application in the Discord Developer Portal for each one.
+The upstream plugin opens one Discord gateway connection per Claude session. Discord enforces one active websocket per bot token, so two sessions racing on the same bot kick each other off. Running channel-isolated sessions in parallel today requires registering a separate bot application per session.
 
-If you spin up channel-specific sessions often, that friction adds up. This fork lets a single bot fan out to N sessions on the same host.
+This fork lets a single bot fan out to N sessions on the same host. v2's daemon/proxy split adds:
+- **No "main agent" coupling**. The daemon outlives any individual Claude session. Closing or crashing a Claude window doesn't take down the bot.
+- **Proxy reconnect**. If the daemon restarts, every proxy resumes automatically; you don't have to relaunch Claude sessions.
 
-## How it works
+## Architecture
 
 ```
-                     Discord gateway (1 bot token)
-                              ↑↓
-                  ┌───────────────────────┐
-                  │   Owner bun process   │  first session to start
-                  │   - discord.js Client │
-                  │   - IPC server        │
-                  │   - own access.json   │
-                  └───────────────────────┘
+                Discord gateway (1 bot token)
+                         ↑↓
+            ┌────────────────────────────┐
+            │  daemon (bun daemon.ts)    │  systemd-managed
+            │  - discord.js Client       │  (or nohup/tmux)
+            │  - IPC server (Unix sock)  │
+            │  - DM pairing + DM gate    │
+            │  - Permission routing      │
+            └────────────────────────────┘
                        ↑ Unix socket
                        │  ~/.claude/channels/discord/owner.sock
-              ┌────────┴───────┐  ┌─────────────────┐
-              │  Proxy bun #1  │  │  Proxy bun #N   │
-              │  - no Client   │  │  - no Client    │
-              │  - IPC client  │  │  - IPC client   │
-              │  - own access  │  │  - own access   │
-              │    .json       │  │    .json        │
-              └────────────────┘  └─────────────────┘
+              ┌────────┴───────┐  ┌────────────────┐
+              │  Proxy bun     │  │  Proxy bun     │   the plugin's
+              │  (server.ts)   │  │  (server.ts)   │   MCP entry — one
+              │  - own access  │  │  - own access  │   per Claude session
+              │  - reconnect   │  │  - reconnect   │
+              └────────────────┘  └────────────────┘
                    ↕ MCP wire        ↕ MCP wire
               ┌─────────────────┐  ┌─────────────────┐
               │ Claude session  │  │ Claude session  │
@@ -37,22 +39,26 @@ If you spin up channel-specific sessions often, that friction adds up. This fork
               └─────────────────┘  └─────────────────┘
 ```
 
-**Mode detection** (`multiplex.ts`): each bun process tries to bind the global Unix socket at `~/.claude/channels/discord/owner.sock`. Success → owner mode; `EADDRINUSE` and a live peer at that socket → proxy mode; stale socket → unlink and retry once.
+**Inbound** (Discord → Claude). The daemon's `messageCreate` handler:
+- runs the DM gate against its own `access.json` for DMs (pairing / allowlist / disabled);
+- serializes guild messages (with a pre-computed `mentioned_bot` flag) and broadcasts JSON-line frames to every connected proxy.
 
-**Inbound** (Discord → Claude): the owner's `messageCreate` handler broadcasts every non-DM message to all connected proxies via JSON-line frames over the Unix socket, then also runs its own `gate()` against its own `access.json` to decide local delivery. Each proxy runs `gateData()` against *its* `access.json` independently and pushes the message into its Claude conversation via `mcp.notification` if it passes.
+Each proxy runs `gateData()` against *its* `access.json` to decide whether to push the message into its Claude conversation via `mcp.notification`.
 
-**Outbound** (Claude → Discord): proxy MCP tool handlers (`reply`, `react`, `edit_message`, `fetch_messages`, `download_attachment`) marshal the call into a `tool_call` IPC frame, await a `tool_result` frame from the owner, and return the result to Claude. The owner's IPC reader executes the call with `bypassAccess: true` — trust here is bounded to "same user, same host," which is the same blast radius as the bot token itself.
+**Outbound** (Claude → Discord). Proxy MCP tool handlers (`reply`, `react`, `edit_message`, `fetch_messages`, `download_attachment`) marshal calls into `tool_call` IPC frames; the daemon executes them with its discord.js Client and returns `tool_result` frames.
 
-DMs and the pairing flow stay owner-only: proxies always drop `channel_type === DM` inbound and ignore `permission_request` notifications.
+**Permission relay**. A proxy's `notifications/claude/channel/permission_request` is forwarded to the daemon, which DMs the `allowFrom` users with buttons. The daemon keeps a `request_id → proxy_socket` map so the button-click (or text-based `yes XXXXX` reply) is routed back to the originating proxy as a `permission_reply`.
 
-## Setup
+**Reconnect**. Proxy disconnects schedule exponential-backoff reconnect (1→2→4→8→…→30s). In-flight tool calls and permission requests are rejected at disconnect time and not retried — Claude's tool layer surfaces the error.
 
-**Prerequisites**: [Bun](https://bun.sh) (`curl -fsSL https://bun.sh/install | bash`) and a configured Discord bot. See the [upstream plugin's README](https://github.com/anthropics/claude-plugins-official/tree/main/plugins/discord) for the bot-setup walkthrough (create application, enable Message Content Intent, invite to server, write token to `~/.claude/channels/discord/.env`).
+## Install
+
+**Prerequisites**: [Bun](https://bun.sh) (`curl -fsSL https://bun.sh/install | bash`) and a configured Discord bot. The bot setup (Developer Portal → Bot → Message Content Intent → invite URL → token in `~/.claude/channels/discord/.env`) is the same as upstream — see the [upstream README](https://github.com/anthropics/claude-plugins-official/tree/main/plugins/discord) for the walkthrough.
 
 **1. Add this marketplace and install the plugin.**
 
 ```sh
-claude plugin marketplace add https://github.com/<your-user>/claude-discord-multiplex
+claude plugin marketplace add https://github.com/lemonclown/claude-discord-multiplex
 claude plugin install discord-multiplex@discord-multiplex-mp
 ```
 
@@ -64,7 +70,7 @@ claude plugin disable discord@claude-plugins-official
 
 **2. Whitelist this plugin in managed settings.**
 
-Claude Code restricts `claude/channel` notification routing to plugins on an org-approved allowlist (`NtH()` in the CLI binary). Without the entry below, the plugin's MCP notifications are accepted but never surfaced into the conversation as `<channel>` blocks. Add to `/etc/claude-code/managed-settings.json` (create the directory with sudo if needed):
+Claude Code restricts the `claude/channel` notification capability to plugins on an org-approved allowlist. Without the entry below, the plugin's MCP notifications are accepted but never surfaced into the conversation as `<channel>` blocks. Add to `/etc/claude-code/managed-settings.json` (create the directory with sudo if needed):
 
 ```json
 {
@@ -74,28 +80,57 @@ Claude Code restricts `claude/channel` notification routing to plugins on an org
 }
 ```
 
-If you cloned this repo and use a different marketplace name (e.g. you registered the directory with `claude plugin marketplace add /local/path` which derives the name from the marketplace.json), update the `marketplace` field accordingly.
+**3. Install the daemon launcher and start it.**
 
-**3. Launch.**
+Copy the launcher onto your `$PATH`:
+
+```sh
+mkdir -p ~/.local/bin
+cp ~/.claude/plugins/cache/discord-multiplex-mp/discord-multiplex/*/bin/claude-discord-multiplex-daemon ~/.local/bin/
+chmod +x ~/.local/bin/claude-discord-multiplex-daemon
+```
+
+(Or clone this repo and symlink `bin/claude-discord-multiplex-daemon`.)
+
+Then pick a supervisor:
+
+*systemd (recommended, auto-restart, auto-start at login):*
+```sh
+mkdir -p ~/.config/systemd/user
+cp ~/.claude/plugins/cache/discord-multiplex-mp/discord-multiplex/*/systemd/claude-discord-multiplex.service \
+   ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now claude-discord-multiplex
+systemctl --user status claude-discord-multiplex   # verify running
+```
+
+*Manual / tmux:*
+```sh
+nohup ~/.local/bin/claude-discord-multiplex-daemon > ~/discord-multiplex.log 2>&1 &
+```
+
+The daemon binds `~/.claude/channels/discord/owner.sock` and writes its PID to `~/.claude/channels/discord/daemon.pid`.
+
+**4. Launch Claude sessions.**
 
 ```sh
 claude --channels plugin:discord-multiplex@discord-multiplex-mp
 ```
 
-The first launch becomes the owner. Subsequent launches in other terminals (or tmux panes) with the same flag attach as proxies automatically.
+Each session's plugin starts up as a proxy and immediately connects to the daemon socket. If the daemon isn't up, the proxy retries with exponential backoff — start the daemon at any point and the proxy attaches.
 
-## Each session has its own access.json
+## Per-session access scoping
 
-`DISCORD_STATE_DIR` controls which `access.json`, `.env`, and `inbox/` a process uses. The owner reads `~/.claude/channels/discord/` by default — its `.env` is where the bot token lives. Proxies should point at a per-session directory:
+`DISCORD_STATE_DIR` controls which `access.json` a proxy uses. The daemon reads `~/.claude/channels/discord/` by default — that's where the bot token (`.env`) and global pairing/DM policy live. Proxies should point at a per-session directory:
 
 ```sh
 DISCORD_STATE_DIR=/path/to/per-session/.claude/channels/discord \
   claude --channels plugin:discord-multiplex@discord-multiplex-mp
 ```
 
-The per-session `access.json` controls which channels that session's Claude actually receives messages from. The proxy's `.env` is *not* read for the bot token — the owner owns the gateway, proxies just route — so you only need `access.json` in each per-session state dir, not a separate bot.
+The per-session `access.json` controls which channels that session's Claude actually receives messages from. A proxy never reads `.env` — the daemon owns the bot token.
 
-To scope a session to a single channel and disable DMs entirely:
+To scope a session to a single channel and drop all DMs:
 
 ```json
 {
@@ -113,12 +148,12 @@ To scope a session to a single channel and disable DMs entirely:
 
 > **Don't use `dmPolicy: "disabled"`** here. The upstream gate logic drops *all* messages (guild and DM) when the policy is `disabled` — that nukes the channel scope you just configured. `"allowlist"` with an empty `allowFrom` drops every DM (no one is on the list) but lets guild messages flow through to the per-channel `groups` check, which is the behavior you want.
 
-## Companion skill: `/discord-isolate`
+## Companion skill: `/discord-multiplex:isolate`
 
-The repo's [`discord-isolate/`](./discord-isolate) directory contains a Claude Code skill that automates the per-channel setup: it copies the source `.claude/channels/discord/` into a target directory, rewrites `access.json` for one channel with DMs locked out, writes a launcher wrapper that exports `DISCORD_STATE_DIR`, and starts a detached tmux session running the launcher. End-to-end one-line setup:
+The plugin bundles a skill that automates the per-channel setup: it copies the source `.claude/channels/discord/` into a target directory, rewrites `access.json` for one channel with DMs locked out, writes a launcher wrapper that exports `DISCORD_STATE_DIR`, and starts a detached tmux session running the launcher. End-to-end one-line setup:
 
 ```
-/discord-isolate ./bot-a 1234567890123456789 --no-mention
+/discord-multiplex:isolate ./bot-a 1234567890123456789 --no-mention
 ```
 
 ## Compared to upstream
@@ -126,40 +161,50 @@ The repo's [`discord-isolate/`](./discord-isolate) directory contains a Claude C
 Same: bot token format, `access.json` schema, MCP tool surface (`reply`/`react`/`edit_message`/`fetch_messages`/`download_attachment`), pairing flow, button-based permission relay, mention/reply detection logic.
 
 Different:
-- Mode detection added at boot; the `discord.js` Client only runs in owner mode.
-- Inbound messages broadcast to proxies via Unix socket; each proxy runs its own gate.
-- Outbound tool calls in proxy mode forward to owner over IPC instead of touching the Discord API directly.
+- The gateway-owning Discord client lives in a standalone daemon (`daemon.ts`) instead of inside the first Claude session.
+- Each Claude session's plugin instance is always a proxy — no mode switching. The proxy talks IPC to the daemon over a Unix socket.
+- Outbound tool calls and permission requests forward to the daemon over IPC; inbound messages broadcast back the same way.
 - Plugin name changed from `discord` to `discord-multiplex` so it can coexist with the upstream entry in `installed_plugins.json` while you migrate.
 
-## v1 limitations
+## v2 limitations
 
-- **Pairing flow is owner-only.** Proxies always drop DMs because the pairing handshake writes to `access.json` and routing the approval back through IPC isn't implemented yet. If you need DM pairing in a session, that session needs to be the owner.
-- **Permission relay is owner-only.** `notifications/claude/channel/permission_request` from a proxy's Claude is logged and ignored — the DM-button UI that drives it lives on the owner's gateway, and request-ID routing back to the originating proxy isn't built yet.
-- **Strict failure mode.** If the owner dies, the Unix socket closes and all proxies exit immediately. No auto-failover; restart the owner first, then the proxies. The thinking is "predictable recovery beats half-broken state."
-- **No outbound rate coordination.** Each proxy issues tool calls independently; the owner serializes them onto a single Discord client. If you slam N proxies, you can hit Discord rate limits faster than the upstream plugin would.
 - **Same-host only.** The IPC socket is a Unix domain socket at a fixed path. No support for remote proxies.
+- **No outbound rate coordination.** Each proxy issues tool calls independently; the daemon serializes them onto a single Discord client. Hammering N proxies hits Discord rate limits faster than the upstream plugin would.
+- **In-flight requests lost on disconnect.** If the daemon restarts while a proxy has tool calls or permission requests outstanding, those reject with `daemon disconnected` — Claude's tool layer surfaces it; no automatic retry. New requests after reconnect work fine.
+- **Single-bot fanout, no policy fanout.** Outbound formatting (`replyToMode`, `chunkMode`, `textChunkLimit`) is read from the daemon's global `access.json`. Proxy-specific overrides would need an IPC schema bump.
 
 ## Debugging
 
-The plugin's stderr is consumed by Claude Code's MCP host and not directly tail-able. For the IPC path, enable file logging:
+The plugin's stderr is consumed by Claude Code's MCP host and not directly tail-able. For the IPC path, enable file logging on either side:
 
 ```sh
+# Daemon
+DISCORD_MUX_DEBUG=1 ~/.local/bin/claude-discord-multiplex-daemon
+#   (or set Environment=DISCORD_MUX_DEBUG=1 in the systemd unit)
+
+# Proxy
 DISCORD_MUX_DEBUG=1 claude --channels plugin:discord-multiplex@discord-multiplex-mp
 ```
 
-Logs land at `/tmp/discord-mux.log` (override with `DISCORD_MUX_DEBUG_FILE`). Each line is tagged with `[pid=X mode=owner|proxy]` so you can disentangle the owner and its proxies. Off by default.
+Logs land at `/tmp/discord-mux.log` (override with `DISCORD_MUX_DEBUG_FILE`). Each line is tagged with `[pid=X role=daemon|proxy]` so you can disentangle who said what. Off by default.
 
 What to look for:
 - `boot: STATE_DIR=...` — which access dir this process reads.
-- `gateway ready: ...` — owner connected to Discord.
-- `IPC connection accepted` (owner) / `proxy IPC reader installed` (proxy) — handshake worked.
-- `broadcast check: isDM=false proxyCount=N` — owner is broadcasting to N proxies.
-- `proxy gateData: ... → deliver|drop` — why a proxy passed or dropped a message.
-- `handleInbound: MCP notification sent ok` — message reached Claude's MCP wire.
+- `gateway ready: ...` (daemon) — Discord login succeeded.
+- `IPC server listening at ...` (daemon) / `connected to daemon` (proxy) — handshake worked.
+- `broadcast msg=... → N proxy/proxies` (daemon) — fan-out happened.
+- `inbound gate: ... → deliver|drop` (proxy) — proxy decision per message.
+- `reconnect scheduled in Xms (attempt #N)` (proxy) — daemon was unreachable; will retry.
 
 ## Access control reference
 
-Access policy semantics are unchanged from upstream. See [`ACCESS.md`](./plugins/discord-multiplex/ACCESS.md) in the plugin directory for the full schema and `/discord-multiplex:access` skill commands.
+Access policy semantics are unchanged from upstream. See [`ACCESS.md`](./plugins/discord-multiplex/ACCESS.md) for the full schema and skill commands. Note that in this fork the policy file is split:
+- **Daemon** reads `~/.claude/channels/discord/access.json` for DM allowlist and pairing state.
+- **Each proxy** reads its own `DISCORD_STATE_DIR/access.json` for inbound filtering.
+
+## Migration from v1 (single-session owner)
+
+If you used `v0.0.4-multiplex.1`, where the first Claude session became the owner: stop all running Claude sessions, start the daemon, then relaunch Claude. The proxy code is now the only mode; there's no automatic "first one wins" promotion.
 
 ## License
 
