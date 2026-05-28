@@ -91,6 +91,8 @@ const mcp = new Server(
       'reply accepts file paths (files: ["/abs/path.png"]) for attachments. Use react to add emoji reactions, and edit_message for interim progress updates. Edits don\'t trigger push notifications — when a long task completes, send a new reply so the user\'s device pings.',
       '',
       "fetch_messages pulls real Discord history. Discord's search API isn't available to bots — if the user asks you to find an old message, fetch more history or ask them roughly when it was.",
+      '',
+      'Acknowledgment: when a channel message asks you to do something non-trivial (anything beyond a one-shot question), send a brief reply first stating what you understood and are about to do — e.g., "받았어요, X 분석 시작합니다" — then start the work. Without an explicit ack the sender has no way to distinguish "in progress" from "disconnected"; the typing indicator only lasts ~10s and is easy to miss. The ack should be ONE short line; save details and findings for follow-up replies. If the request really is trivial (a quick fact lookup) just answer directly — no ack needed.',
     ].join('\n'),
   },
 )
