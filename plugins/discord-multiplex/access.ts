@@ -88,12 +88,23 @@ export function pruneExpired(a: Access): boolean {
 
 /**
  * Proxy-side gate against a serialized inbound message. No discord.js
- * dependency. DMs are daemon-only (pairing requires single source of truth
- * on the daemon's access.json), so proxies always drop them.
+ * dependency.
+ *
+ * DMs reach the proxy after the daemon's gate already verified the sender
+ * was paired (in the daemon's global allowFrom). The proxy then applies its
+ * own per-session allowFrom — useful when you want only one of many proxies
+ * to see DMs from a given user.
+ *
+ * Set the proxy's `access.json` `allowFrom: []` to block all DMs from
+ * reaching this proxy's Claude.
  */
 export function gateData(m: SerializedMessage, access: Access): 'deliver' | 'drop' {
   if (access.dmPolicy === 'disabled') return 'drop'
-  if (m.channel_type === CHANNEL_TYPE_DM) return 'drop'
+
+  if (m.channel_type === CHANNEL_TYPE_DM) {
+    if (access.allowFrom.includes(m.author_id)) return 'deliver'
+    return 'drop'
+  }
 
   const channelId = m.is_thread ? (m.parent_id ?? m.chat_id) : m.chat_id
   const policy = access.groups[channelId]
